@@ -189,7 +189,38 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
     return () => onRegisterIframe(instance.instanceId, null);
   }, [instance.instanceId, instance.reloadKey, iframeSrc, onRegisterIframe]);
 
-  const sendHandshake = () => {
+  const handshakeAckRef = useRef(false);
+  const handshakeTimersRef = useRef<number[]>([]);
+
+  const clearHandshakeTimers = () => {
+    for (const id of handshakeTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    handshakeTimersRef.current = [];
+  };
+
+  useEffect(() => {
+    const onReady = (ev: MessageEvent) => {
+      const data = ev.data;
+      if (
+        data &&
+        typeof data === "object" &&
+        data.__omniview === true &&
+        data.type === "OMNIVIEW_READY" &&
+        data.instanceId === instance.instanceId
+      ) {
+        handshakeAckRef.current = true;
+        clearHandshakeTimers();
+      }
+    };
+    window.addEventListener("message", onReady);
+    return () => {
+      window.removeEventListener("message", onReady);
+      clearHandshakeTimers();
+    };
+  }, [instance.instanceId]);
+
+  const postHandshakeMessage = () => {
     iframeRef.current?.contentWindow?.postMessage(
       {
         __omniview: true,
@@ -206,6 +237,21 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
       },
       "*"
     );
+  };
+
+  const sendHandshake = () => {
+    handshakeAckRef.current = false;
+    clearHandshakeTimers();
+    postHandshakeMessage();
+    // Retry briefly in case the content script attaches just after iframe onLoad on cached loads
+    for (const delay of [150, 500, 1200]) {
+      const timerId = window.setTimeout(() => {
+        if (!handshakeAckRef.current) {
+          postHandshakeMessage();
+        }
+      }, delay);
+      handshakeTimersRef.current.push(timerId);
+    }
   };
 
   const isTv = device.category === "Smart TV";

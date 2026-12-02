@@ -137,10 +137,36 @@ import {
     el.textContent = css;
   }
 
+  let savedOriginalDir: string | null = null;
+  let hasCapturedOriginalDir = false;
+  let savedOriginalFontSize: string | null = null;
+  let hasCapturedOriginalFontSize = false;
+
   function applyA11yStress(rtl: boolean, textScale: number) {
-    document.documentElement.dir = rtl ? "rtl" : "";
-    document.documentElement.style.fontSize =
-      textScale !== 1 ? `${Math.round(textScale * 100)}%` : "";
+    if (rtl) {
+      if (!hasCapturedOriginalDir) {
+        savedOriginalDir = document.documentElement.getAttribute("dir");
+        hasCapturedOriginalDir = true;
+      }
+      document.documentElement.dir = "rtl";
+    } else if (hasCapturedOriginalDir) {
+      // Restore the exact original `dir` attribute (e.g. `dir="ltr"`, required by Tailwind `ltr:` rules)
+      if (savedOriginalDir === null) {
+        document.documentElement.removeAttribute("dir");
+      } else {
+        document.documentElement.setAttribute("dir", savedOriginalDir);
+      }
+    }
+
+    if (textScale !== 1) {
+      if (!hasCapturedOriginalFontSize) {
+        savedOriginalFontSize = document.documentElement.style.fontSize;
+        hasCapturedOriginalFontSize = true;
+      }
+      document.documentElement.style.fontSize = `${Math.round(textScale * 100)}%`;
+    } else if (hasCapturedOriginalFontSize) {
+      document.documentElement.style.fontSize = savedOriginalFontSize ?? "";
+    }
   }
 
   function collectPageAudit() {
@@ -549,6 +575,16 @@ import {
       }
 
       case "OMNIVIEW_SET_SYNC": {
+        if (!instanceId && typeof data.instanceId === "string" && data.instanceId.length > 0) {
+          instanceId = data.instanceId;
+          lastReportedUrl = window.location.href;
+          startUrlWatcher();
+          postToParent({
+            type: "OMNIVIEW_READY",
+            instanceId,
+            href: window.location.href,
+          });
+        }
         syncScrollEnabled = Boolean(data.syncScroll);
         if (typeof data.syncInteractions === "boolean") {
           syncInteractionsEnabled = data.syncInteractions;

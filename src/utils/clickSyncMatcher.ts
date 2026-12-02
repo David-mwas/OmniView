@@ -174,11 +174,11 @@ export function isElementVisible(el: Element, win: Window): boolean {
     if (cs.display === "none" || cs.visibility === "hidden") {
       return false;
     }
+    if (cur === el && (Number.parseFloat(cs.opacity) === 0 || cs.pointerEvents === "none")) {
+      return false;
+    }
     if (cs.position === "fixed") {
       inFixedLayer = true;
-    }
-    if (cur === el && Number.parseFloat(cs.opacity) === 0) {
-      return false;
     }
     if (cur.tagName.toLowerCase() === "body") break;
     cur = cur.parentElement;
@@ -198,6 +198,31 @@ export function isElementVisible(el: Element, win: Window): boolean {
   return true;
 }
 
+/**
+ * Checks whether an in-viewport element is actually on top (not occluded behind
+ * an already-open sidebar drawer, modal, or backdrop overlay). Elements scrolled
+ * outside the viewport vertically are not rejected.
+ */
+export function isElementUnoccluded(
+  el: Element,
+  doc: Document,
+  win: Window
+): boolean {
+  if (typeof doc.elementFromPoint !== "function") return true;
+  const rect = el.getBoundingClientRect();
+  const vw = win.innerWidth || 0;
+  const vh = win.innerHeight || 0;
+  if (vw <= 0 || vh <= 0) return true;
+
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  if (cx < 0 || cx >= vw || cy < 0 || cy >= vh) return true;
+
+  const topEl = doc.elementFromPoint(cx, cy);
+  if (!topEl) return true;
+  return el === topEl || el.contains(topEl) || topEl.contains(el);
+}
+
 export function isBackdropElement(el: Element, win: Window): boolean {
   const tag = el.tagName.toLowerCase();
   if (["button", "a", "input", "select", "textarea", "label"].includes(tag)) {
@@ -206,6 +231,7 @@ export function isBackdropElement(el: Element, win: Window): boolean {
   const text = (el.textContent ?? "").trim();
   if (text.length > 0) return false;
   const cs = win.getComputedStyle(el);
+  if (cs.pointerEvents === "none") return false;
   if (cs.position !== "fixed" && cs.position !== "absolute") return false;
   const rect = el.getBoundingClientRect();
   const vw = win.innerWidth || 1;
@@ -428,16 +454,19 @@ export function findBestClickTarget(
   win: Window,
   fp: Partial<ClickFingerprint>
 ): Element | null {
-  // 1. High-specificity direct attribute selector (prefer visible matches!)
+  const isClickable = (el: Element) =>
+    isElementVisible(el, win) && isElementUnoccluded(el, doc, win);
+
+  // 1. High-specificity direct attribute selector (prefer visible & unoccluded matches!)
   if (fp.selector && isHighSpecificitySelector(fp.selector)) {
     try {
       const matches = Array.from(doc.querySelectorAll(fp.selector));
-      const visibleMatches = matches.filter((m) => isElementVisible(m, win));
-      if (visibleMatches.length === 1) {
-        return visibleMatches[0];
+      const clickableMatches = matches.filter(isClickable);
+      if (clickableMatches.length === 1) {
+        return clickableMatches[0];
       }
-      if (visibleMatches.length > 1) {
-        return visibleMatches.sort(
+      if (clickableMatches.length > 1) {
+        return clickableMatches.sort(
           (a, b) => scoreCandidate(b, fp, win) - scoreCandidate(a, fp, win)
         )[0];
       }
@@ -448,20 +477,47 @@ export function findBestClickTarget(
 
   // 2. Full-viewport modal/sidebar backdrop overlay click (clicking outside to close drawer)
   if (fp.isBackdropLike) {
+    // Prefer exact fullPath backdrop match first when DOM structure matches
+    if (fp.fullPath) {
+      try {
+        const directBackdrop = doc.querySelector(fp.fullPath);
+        if (
+          directBackdrop &&
+          isElementVisible(directBackdrop, win) &&
+          isBackdropElement(directBackdrop, win)
+        ) {
+          return directBackdrop;
+        }
+      } catch {
+        // ignore invalid fullPath
+      }
+    }
+
     const overlays = Array.from(doc.querySelectorAll("div, section, aside")).filter(
       (el) => isElementVisible(el, win) && isBackdropElement(el, win)
     );
     if (overlays.length > 0) {
-      return overlays[overlays.length - 1];
+      // Prefer dimmed/tinted backdrops over transparent wrapper divs
+      const dimmed = overlays.filter((el) => {
+        const bg = win.getComputedStyle(el).backgroundColor ?? "";
+        return (
+          bg !== "" &&
+          bg !== "transparent" &&
+          bg !== "rgba(0, 0, 0, 0)" &&
+          bg !== "rgba(0,0,0,0)"
+        );
+      });
+      const pool = dimmed.length > 0 ? dimmed : overlays;
+      return pool[pool.length - 1];
     }
     return null;
   }
 
-  // 3. Exact anchored fullPath (verify element is visible and consistent)
+  // 3. Exact anchored fullPath (verify element is visible, unoccluded, and consistent)
   if (fp.fullPath) {
     try {
       const match = doc.querySelector(fp.fullPath);
-      if (match && isElementVisible(match, win)) {
+      if (match && isClickable(match)) {
         const sameTag = !fp.tagName || match.tagName.toLowerCase() === fp.tagName;
         const svgOk =
           !fp.svgSignature ||
@@ -481,7 +537,7 @@ export function findBestClickTarget(
     }
   }
 
-  // 4. Breakpoint-resilient scoring across visible interactive candidates
+  // 4. Breakpoint-resilient scoring across visible & unoccluded interactive candidates
   const candidateSelector =
     fp.tagName && !INTERACTIVE_MATCH_SELECTOR.includes(fp.tagName)
       ? `${INTERACTIVE_MATCH_SELECTOR}, ${fp.tagName}`
@@ -489,8 +545,8 @@ export function findBestClickTarget(
 
   let candidates: Element[] = [];
   try {
-    candidates = Array.from(doc.querySelectorAll(candidateSelector)).filter((c) =>
-      isElementVisible(c, win)
+    candidates = Array.from(doc.querySelectorAll(candidateSelector)).filter(
+      isClickable
     );
   } catch {
     candidates = [];
@@ -510,11 +566,11 @@ export function findBestClickTarget(
     return bestEl;
   }
 
-  // 5. Legacy selector fallback (only if visible and consistent with SVG/text)
+  // 5. Legacy selector fallback (only if visible, unoccluded, and consistent with SVG/text)
   if (fp.selector && !isHighSpecificitySelector(fp.selector)) {
     try {
-      const matches = Array.from(doc.querySelectorAll(fp.selector)).filter((m) =>
-        isElementVisible(m, win)
+      const matches = Array.from(doc.querySelectorAll(fp.selector)).filter(
+        isClickable
       );
       if (matches.length === 1) {
         const m = matches[0];

@@ -22,6 +22,8 @@ interface MockStyle {
   visibility?: string;
   opacity?: string;
   position?: string;
+  pointerEvents?: string;
+  backgroundColor?: string;
 }
 
 class MockElement {
@@ -162,15 +164,30 @@ class MockElement {
     return out;
   }
 
+  contains(other: MockElement | null): boolean {
+    let cur: MockElement | null = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   querySelector(selector: string): MockElement | null {
     return this.querySelectorAll(selector)[0] ?? null;
   }
 }
 
-function makeEnv(root: MockElement, innerWidth = 390, innerHeight = 844) {
+function makeEnv(
+  root: MockElement,
+  innerWidth = 390,
+  innerHeight = 844,
+  elementFromPoint?: (x: number, y: number) => MockElement | null
+) {
   const doc = {
     querySelector: (s: string) => root.querySelector(s),
     querySelectorAll: (s: string) => root.querySelectorAll(s),
+    ...(elementFromPoint ? { elementFromPoint } : {}),
   } as unknown as Document;
   const win = {
     innerWidth,
@@ -180,6 +197,8 @@ function makeEnv(root: MockElement, innerWidth = 390, innerHeight = 844) {
       visibility: el.style.visibility ?? "visible",
       opacity: el.style.opacity ?? "1",
       position: el.style.position ?? "static",
+      pointerEvents: el.style.pointerEvents ?? "auto",
+      backgroundColor: el.style.backgroundColor ?? "rgba(0, 0, 0, 0)",
     }),
   } as unknown as Window;
   return { doc, win };
@@ -406,5 +425,80 @@ describe("clickSyncMatcher — cross-breakpoint sidebar & icon button mirroring"
         ariaExpanded: "false",
       })
     ).toBe(false);
+  });
+
+  it("skips clicking a header hamburger button occluded behind an already-open sidebar drawer", () => {
+    // 3rd device (closed): user clicks visible hamburger in header
+    const closedHamburger = new MockElement("button", {
+      attrs: { class: "collapse-icon p-2" },
+      rect: { left: 160, top: 12, width: 32, height: 32 },
+      children: [makeMenuSvg()],
+    });
+    const closedRoot = new MockElement("body", {
+      children: [new MockElement("header", { children: [closedHamburger] })],
+    });
+    const closedEnv = makeEnv(closedRoot, 800, 1280, () => closedHamburger);
+    const fp = buildClickFingerprint(
+      closedHamburger as unknown as Element,
+      closedEnv.doc,
+      closedEnv.win
+    );
+
+    // Devices 1 & 2 (already OPEN): header hamburger is covered by z-50 sidebar/backdrop
+    const openBackdrop = new MockElement("div", {
+      attrs: { class: "fixed inset-0 bg-black/60 z-50" },
+      style: { position: "fixed", backgroundColor: "rgba(0, 0, 0, 0.6)" },
+      rect: { left: 0, top: 0, width: 360, height: 800 },
+    });
+    const occludedHamburger = new MockElement("button", {
+      attrs: { class: "collapse-icon p-2" },
+      rect: { left: 160, top: 12, width: 32, height: 32 },
+      children: [makeMenuSvg()],
+    });
+    const openRoot = new MockElement("body", {
+      children: [
+        openBackdrop,
+        new MockElement("header", { children: [occludedHamburger] }),
+      ],
+    });
+    // elementFromPoint at (176, 28) returns the covering backdrop, NOT the hamburger
+    const openEnv = makeEnv(openRoot, 360, 800, () => openBackdrop);
+
+    expect(findBestClickTarget(openEnv.doc, openEnv.win, fp)).toBeNull();
+  });
+
+  it("ignores pointer-events-none toast containers when mirroring backdrop close clicks", () => {
+    const phoneBackdrop = new MockElement("div", {
+      attrs: { class: "fixed inset-0 bg-black/60 z-50" },
+      style: { position: "fixed", backgroundColor: "rgba(0, 0, 0, 0.6)" },
+      rect: { left: 0, top: 0, width: 360, height: 800 },
+    });
+    const phoneRoot = new MockElement("body", { children: [phoneBackdrop] });
+    const phoneEnv = makeEnv(phoneRoot, 360, 800);
+    const fp = buildClickFingerprint(
+      phoneBackdrop as unknown as Element,
+      phoneEnv.doc,
+      phoneEnv.win
+    );
+
+    const realBackdrop = new MockElement("div", {
+      attrs: { class: "fixed inset-0 bg-black/60 z-50" },
+      style: { position: "fixed", backgroundColor: "rgba(0, 0, 0, 0.6)" },
+      rect: { left: 0, top: 0, width: 393, height: 852 },
+    });
+    const toastPortal = new MockElement("div", {
+      attrs: { class: "fixed inset-0 pointer-events-none z-50" },
+      style: { position: "fixed", pointerEvents: "none" },
+      rect: { left: 0, top: 0, width: 393, height: 852 },
+    });
+    const otherRoot = new MockElement("body", {
+      children: [
+        new MockElement("div", { children: [realBackdrop] }),
+        toastPortal,
+      ],
+    });
+    const otherEnv = makeEnv(otherRoot, 393, 852);
+
+    expect(findBestClickTarget(otherEnv.doc, otherEnv.win, fp)).toBe(realBackdrop);
   });
 });
