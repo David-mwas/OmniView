@@ -1,3 +1,11 @@
+import {
+  buildClickFingerprint,
+  buildPrimarySelector,
+  findBestClickTarget,
+  shouldSkipDueToAriaExpanded,
+  type ClickFingerprint,
+} from "../utils/clickSyncMatcher";
+
 /**
  * OmniView Iframe Sync Bridge (Content Script)
  * Stays completely dormant unless explicitly handshaked by the OmniView simulator parent window.
@@ -321,76 +329,66 @@
     }
   }
 
-  /**
-   * Builds a resilient CSS selector for an element so clicks & inputs can be
-   * mirrored accurately across devices of different viewport sizes.
-   */
   function buildSelector(el: Element): string | null {
-    if (el.id) {
-      return `#${CSS.escape(el.id)}`;
-    }
-
-    const testId = el.getAttribute("data-testid");
-    if (testId) {
-      return `[data-testid="${CSS.escape(testId)}"]`;
-    }
-
-    const tag = el.tagName.toLowerCase();
-    if (tag === "a") {
-      const href = el.getAttribute("href");
-      if (href && href !== "#" && !href.startsWith("javascript:")) {
-        return `a[href="${CSS.escape(href)}"]`;
-      }
-    }
-
-    if (tag === "input" || tag === "textarea" || tag === "select") {
-      const name = el.getAttribute("name");
-      if (name) return `${tag}[name="${CSS.escape(name)}"]`;
-      const placeholder = el.getAttribute("placeholder");
-      if (placeholder) return `${tag}[placeholder="${CSS.escape(placeholder)}"]`;
-    }
-
-    const ariaLabel = el.getAttribute("aria-label");
-    if (ariaLabel) {
-      return `${tag}[aria-label="${CSS.escape(ariaLabel)}"]`;
-    }
-
-    // Structural nth-of-type fallback path
-    const parts: string[] = [];
-    let current: Element | null = el;
-    let depth = 0;
-    while (current && current.nodeType === 1 && depth < 6) {
-      const currTag = current.tagName.toLowerCase();
-      if (currTag === "html" || currTag === "body") break;
-      if (current.id) {
-        parts.unshift(`#${CSS.escape(current.id)}`);
-        break;
-      }
-      const parent: Element | null = current.parentElement;
-      if (!parent) {
-        parts.unshift(currTag);
-        break;
-      }
-      const siblings = Array.from(parent.children).filter(
-        (c) => c.tagName === current!.tagName
-      );
-      const index = siblings.indexOf(current) + 1;
-      parts.unshift(
-        siblings.length > 1 ? `${currTag}:nth-of-type(${index})` : currTag
-      );
-      current = parent;
-      depth++;
-    }
-
-    return parts.length > 0 ? parts.join(" > ") : null;
+    const sel = buildPrimarySelector(el);
+    return sel || null;
   }
 
-  function findClickableTarget(target: EventTarget | null): HTMLElement | null {
+  function findClickableTarget(target: EventTarget | null): Element | null {
     if (!(target instanceof Element)) return null;
     const interactive = target.closest(
-      'a, button, [role="button"], [role="tab"], [role="menuitem"], summary, label, input, select, textarea'
+      'a, button, [role="button"], [role="tab"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="option"], summary, label, input, select, textarea, [data-testid], [data-sidebar], [data-action], [data-toggle], [data-bs-toggle], [aria-controls], [aria-expanded], [tabindex]:not([tabindex="-1"])'
     );
-    return (interactive as HTMLElement | null) ?? (target as HTMLElement);
+    if (interactive) return interactive;
+
+    // Walk up out of <svg>/<path> to the nearest clickable HTMLElement container
+    let cur: Element | null = target;
+    let firstHtml: HTMLElement | null = null;
+    let depth = 0;
+    while (cur && depth < 6) {
+      if (cur instanceof HTMLElement) {
+        if (!firstHtml) firstHtml = cur;
+        const tag = cur.tagName.toLowerCase();
+        if (tag === "body" || tag === "html") break;
+        const style = window.getComputedStyle(cur);
+        if (style.cursor === "pointer" || cur.hasAttribute("onclick")) {
+          return cur;
+        }
+      }
+      cur = cur.parentElement;
+      depth++;
+    }
+    return firstHtml ?? target;
+  }
+
+  function triggerRemoteClick(el: Element) {
+    const commonInit: MouseEventInit = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+    };
+    try {
+      if (typeof PointerEvent !== "undefined") {
+        el.dispatchEvent(
+          new PointerEvent("pointerdown", { ...commonInit, isPrimary: true })
+        );
+      }
+      el.dispatchEvent(new MouseEvent("mousedown", commonInit));
+      if (typeof PointerEvent !== "undefined") {
+        el.dispatchEvent(
+          new PointerEvent("pointerup", { ...commonInit, isPrimary: true })
+        );
+      }
+      el.dispatchEvent(new MouseEvent("mouseup", commonInit));
+    } catch {
+      // ignore synthetic pointer/mouse errors on exotic elements
+    }
+
+    if (el instanceof HTMLElement) {
+      el.click();
+    } else {
+      el.dispatchEvent(new MouseEvent("click", commonInit));
+    }
   }
 
   function checkUrlChange() {
@@ -438,16 +436,16 @@
     const target = findClickableTarget(ev.target);
     if (!target) return;
 
-    const selector = buildSelector(target);
-    const textHint = (target.textContent ?? "").trim().slice(0, 60);
+    const fingerprint = buildClickFingerprint(target, document, window);
 
-    if (selector) {
+    if (fingerprint.selector || fingerprint.fullPath || fingerprint.svgSignature || fingerprint.isBackdropLike) {
       postToParent({
         type: "OMNIVIEW_CLICK_EVENT",
         instanceId,
-        selector,
-        tagName: target.tagName.toLowerCase(),
-        textHint,
+        selector: fingerprint.selector,
+        tagName: fingerprint.tagName,
+        textHint: fingerprint.textHint,
+        fingerprint,
       });
     }
 
@@ -702,30 +700,19 @@
 
       case "OMNIVIEW_APPLY_CLICK": {
         if (!instanceId || data.sourceInstanceId === instanceId) return;
-        const selector = typeof data.selector === "string" ? data.selector : "";
-        if (!selector) return;
+        const fp: Partial<ClickFingerprint> =
+          data.fingerprint && typeof data.fingerprint === "object"
+            ? (data.fingerprint as ClickFingerprint)
+            : {
+                selector: typeof data.selector === "string" ? data.selector : "",
+                tagName: typeof data.tagName === "string" ? data.tagName : "",
+                textHint: typeof data.textHint === "string" ? data.textHint : "",
+              };
 
-        let el: HTMLElement | null = null;
-        try {
-          el = document.querySelector<HTMLElement>(selector);
-        } catch {
-          el = null;
-        }
-
-        // Fallback match by tagName + exact text if layout-specific selector differs
-        if (!el && typeof data.tagName === "string" && typeof data.textHint === "string" && data.textHint.length > 0) {
-          const candidates = Array.from(
-            document.querySelectorAll<HTMLElement>(data.tagName)
-          );
-          el =
-            candidates.find(
-              (c) => (c.textContent ?? "").trim().slice(0, 60) === data.textHint
-            ) ?? null;
-        }
-
-        if (el) {
+        const el = findBestClickTarget(document, window, fp);
+        if (el && !shouldSkipDueToAriaExpanded(el, fp)) {
           setRemoteActionGuard(400, true);
-          el.click();
+          triggerRemoteClick(el);
         }
         break;
       }

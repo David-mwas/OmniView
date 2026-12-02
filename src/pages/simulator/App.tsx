@@ -354,6 +354,7 @@ export const App: React.FC = () => {
               selector: data.selector,
               tagName: data.tagName,
               textHint: data.textHint,
+              fingerprint: data.fingerprint,
             },
             "*"
           );
